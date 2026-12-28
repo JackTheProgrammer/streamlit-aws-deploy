@@ -1,0 +1,114 @@
+---
+- name: Provision AWS Infrastructure for Streamlit and PostgreSQL
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    region: "{{ lookup('env', 'AWS_REGION') | default('ap-southeast-2', true) }}"
+    key_name: "streamlit-devops-key"
+    instance_type: "t3.micro"
+    # Official Ubuntu 24.04 LTS AMI lookup
+    ami_owner: "099720109477"
+
+  tasks:
+    - name: Find latest Ubuntu 24.04 AMI
+      amazon.aws.ec2_ami_info:
+        region: "{{ region }}"
+        owners: "{{ ami_owner }}"
+        filters:
+          name: "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"
+          architecture: "x86_64"
+      register: ami_info
+
+    - name: Set latest AMI ID
+      ansible.builtin.set_fact:
+        ubuntu_ami: "{{ (ami_info.images | sort(attribute='creation_date', reverse=true) | first).image_id }}"
+
+    - name: Create EC2 SSH key pair
+      amazon.aws.ec2_key:
+        name: "{{ key_name }}"
+        region: "{{ region }}"
+      register: ec2_key_result
+
+    - name: Save private key locally
+      ansible.builtin.copy:
+        content: "{{ ec2_key_result.key.private_key }}"
+        dest: "./{{ key_name }}.pem"
+        mode: "0400"
+      when: ec2_key_result.changed
+
+    - name: Create Web Security Group (SSH + Streamlit 8501)
+      amazon.aws.ec2_security_group:
+        name: "streamlit-web-sg"
+        description: "Allow SSH and Streamlit traffic"
+        region: "{{ region }}"
+        rules:
+          - proto: tcp
+            ports: [22, 8501]
+            cidr_ip: "0.0.0.0/0"
+      register: web_sg
+
+    - name: Create DB Security Group (SSH + Postgres 5432 from Web SG only)
+      amazon.aws.ec2_security_group:
+        name: "postgres-db-sg"
+        description: "Allow SSH and PostgreSQL from Web SG"
+        region: "{{ region }}"
+        rules:
+          - proto: tcp
+            ports: [22]
+            cidr_ip: "0.0.0.0/0"
+          - proto: tcp
+            ports: [5432]
+            group_id: "{{ web_sg.group_id }}"
+
+    - name: Launch PostgreSQL EC2 Instance
+      amazon.aws.ec2_instance:
+        name: "postgres-server"
+        key_name: "{{ key_name }}"
+        instance_type: "{{ instance_type }}"
+        image_id: "{{ ubuntu_ami }}"
+        security_group: "postgres-db-sg"
+        region: "{{ region }}"
+        network:
+          assign_public_ip: true
+        wait: true
+      register: db_instance
+
+    - name: Launch Streamlit EC2 Instance
+      amazon.aws.ec2_instance:
+        name: "streamlit-server"
+        key_name: "{{ key_name }}"
+        instance_type: "{{ instance_type }}"
+        image_id: "{{ ubuntu_ami }}"
+        security_group: "streamlit-web-sg"
+        region: "{{ region }}"
+        network:
+          assign_public_ip: true
+        wait: true
+      register: app_instance
+
+    - name: Generate Ansible inventory file
+      ansible.builtin.copy:
+        dest: "./inventory.ini"
+        content: |
+          [db]
+          {{ db_instance.instances[0].public_ip_address }} private_ip={{ db_instance.instances[0].private_ip_address }}
+
+          [app]
+          {{ app_instance.instances[0].public_ip_address }}
+
+          [all:vars]
+          ansible_user=ubuntu
+          ansible_ssh_private_key_file=./{{ key_name }}.pem
+          ansible_ssh_common_args='-o StrictHostKeyChecking=no'
+
+    - name: Wait for SSH to become available on both instances
+      ansible.builtin.wait_for:
+        host: "{{ item }}"
+        port: 22
+        delay: 10
+        timeout: 300
+      loop:
+        - "{{ db_instance.instances[0].public_ip_address }}"
+        - "{{ app_instance.instances[0].public_ip_address }}"
+

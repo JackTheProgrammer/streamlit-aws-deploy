@@ -1,0 +1,145 @@
+---
+- name: Configure PostgreSQL Database Server
+  hosts: db
+  become: true
+  vars:
+    db_name: "appdb"
+    db_user: "appuser"
+    db_pass: "SuperSecret123!"
+
+  tasks:
+    - name: Install PostgreSQL, psycopg2, and acl
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - postgresql-contrib
+          - python3-psycopg2
+          - acl
+        state: present
+        update_cache: true
+
+    - name: Ensure PostgreSQL service is started
+      ansible.builtin.service:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Create application database user
+      community.postgresql.postgresql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_pass }}"
+        state: present
+      become_user: postgres
+
+    - name: Create application database
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+        owner: "{{ db_user }}"
+        state: present
+      become_user: postgres
+
+    - name: Grant database privileges to application user
+      community.postgresql.postgresql_privs:
+        login_db: "{{ db_name }}"
+        privs: ALL
+        type: database
+        obj: "{{ db_name }}"
+        role: "{{ db_user }}"
+        state: present
+      become_user: postgres
+
+    - name: Allow PostgreSQL to listen on all interfaces
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql/16/main/postgresql.conf
+        regexp: "^#?listen_addresses"
+        line: "listen_addresses = '*'"
+      notify: Restart PostgreSQL
+
+    - name: Allow connections from VPC private subnet in pg_hba.conf
+      community.postgresql.postgresql_pg_hba:
+        dest: /etc/postgresql/16/main/pg_hba.conf
+        contype: host
+        databases: "{{ db_name }}"
+        users: "{{ db_user }}"
+        source: "172.31.0.0/16"
+        method: scram-sha-256
+      notify: Restart PostgreSQL
+
+  handlers:
+    - name: Restart PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted
+
+- name: Deploy Python Streamlit App Server
+  hosts: app
+  become: true
+  vars:
+    app_dir: "/opt/streamlit-app"
+    db_private_ip: "{{ hostvars[groups['db'][0]]['private_ip'] }}"
+
+  tasks:
+    - name: Install Python venv and pip
+      ansible.builtin.apt:
+        name:
+          - python3-venv
+          - python3-pip
+        state: present
+        update_cache: true
+
+    - name: Create application directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: "0755"
+
+    - name: Copy Streamlit app and requirements
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ app_dir }}/"
+        owner: ubuntu
+        group: ubuntu
+      loop:
+        - files/app.py
+        - files/requirements.txt
+
+    - name: Create virtual environment and install dependencies
+      ansible.builtin.pip:
+        requirements: "{{ app_dir }}/requirements.txt"
+        virtualenv: "{{ app_dir }}/venv"
+        virtualenv_command: python3 -m venv
+      become_user: ubuntu
+
+    - name: Create systemd service for Streamlit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/streamlit.service
+        content: |
+          [Unit]
+          Description=Streamlit Web Application
+          After=network.target
+
+          [Service]
+          User=ubuntu
+          WorkingDirectory={{ app_dir }}
+          Environment="DB_HOST={{ db_private_ip }}"
+          Environment="DB_NAME=appdb"
+          Environment="DB_USER=appuser"
+          Environment="DB_PASS=SuperSecret123!"
+          ExecStart={{ app_dir }}/venv/bin/streamlit run app.py --server.port 8501 --server.address 0.0.0.0
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start Streamlit service
+      ansible.builtin.systemd:
+        name: streamlit
+        daemon_reload: true
+        state: started
+        enabled: true
+
+    - name: Print Streamlit App URL
+      ansible.builtin.debug:
+        msg: "Your app is live at http://{{ inventory_hostname }}:8501"
