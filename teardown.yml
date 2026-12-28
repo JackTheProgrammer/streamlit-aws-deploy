@@ -1,0 +1,50 @@
+---
+- name: Tear Down AWS Infrastructure for Streamlit and PostgreSQL
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    region: "{{ lookup('env', 'AWS_REGION') | default('ap-southeast-2', true) }}"
+    key_name: "streamlit-devops-key"
+
+  tasks:
+    - name: Terminate PostgreSQL and Streamlit EC2 instances
+      amazon.aws.ec2_instance:
+        state: absent
+        region: "{{ region }}"
+        filters:
+          "tag:Name":
+            - "postgres-server"
+            - "streamlit-server"
+          instance-state-name:
+            - pending
+            - running
+            - stopping
+            - stopped
+        wait: true
+
+    - name: Delete DB Security Group
+      amazon.aws.ec2_security_group:
+        name: "postgres-db-sg"
+        state: absent
+        region: "{{ region }}"
+
+    - name: Delete Web Security Group
+      amazon.aws.ec2_security_group:
+        name: "streamlit-web-sg"
+        state: absent
+        region: "{{ region }}"
+
+    - name: Delete EC2 SSH Key Pair from AWS
+      amazon.aws.ec2_key:
+        name: "{{ key_name }}"
+        state: absent
+        region: "{{ region }}"
+
+    - name: Remove local private key and generated inventory
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "./{{ key_name }}.pem"
+        - "./inventory.ini"
